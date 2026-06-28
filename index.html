@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Scooter OS Pro</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+<style>
+body{
+margin:0;
+background:#050505;
+color:white;
+font-family:Arial;
+display:flex;
+justify-content:center;
+padding:20px;
+}
+
+.app{
+width:900px;
+background:#121212;
+border-radius:20px;
+padding:25px;
+box-shadow:0 0 60px rgba(0,255,180,0.12);
+}
+
+h1{
+text-align:center;
+color:#00ffb3;
+}
+
+.row{
+display:flex;
+gap:10px;
+margin-top:15px;
+}
+
+select,button{
+flex:1;
+padding:12px;
+border:none;
+border-radius:10px;
+background:#1e1e1e;
+color:white;
+}
+
+button{
+background:#00ffb3;
+color:black;
+font-weight:bold;
+cursor:pointer;
+}
+
+.grid{
+display:grid;
+grid-template-columns:repeat(3,1fr);
+gap:15px;
+margin-top:20px;
+}
+
+.card{
+background:radial-gradient(circle at top,#1c1c1c,#0a0a0a);
+padding:15px;
+border-radius:15px;
+text-align:center;
+}
+
+.value{
+font-size:26px;
+color:#00ffb3;
+text-shadow:0 0 10px #00ffb3;
+margin-top:8px;
+}
+
+#map{
+height:280px;
+margin-top:20px;
+border-radius:15px;
+}
+
+.log{
+margin-top:15px;
+background:#1a1a1a;
+padding:12px;
+border-radius:10px;
+font-size:13px;
+color:#aaa;
+}
+
+canvas{
+margin-top:20px;
+background:#0d0d0d;
+border-radius:15px;
+}
+</style>
+</head>
+
+<body>
+
+<div class="app">
+
+<h1>🛴 Scooter OS Pro</h1>
+
+<div class="row">
+<select id="model">
+<option>Segway Max G2</option>
+<option>Segway ZT3 Pro</option>
+<option>Xiaomi 4 Pro</option>
+<option>Xiaomi 5 Max</option>
+</select>
+
+<button onclick="connect()">🔵 Start</button>
+<button id="btConnect" onclick="connectBluetooth()" style="background:#4287f5;display:none;">📡 BT Connect</button>
+<button id="unlockBtn" onclick="toggleSpeedUnlock()" style="background:#ff6b35;display:none;">🔓 Unlock</button>
+</div>
+
+<div class="grid">
+
+<div class="card">
+🔋 Akku
+<div class="value" id="battery">--</div>
+</div>
+
+<div class="card">
+⚡ Speed
+<div class="value" id="speed">0</div>
+</div>
+
+<div class="card">
+📍 GPS
+<div class="value" id="gps">--</div>
+</div>
+
+</div>
+
+<div style="margin-top:20px;background:#1a1a1a;padding:15px;border-radius:15px;">
+<label style="display:block;margin-bottom:10px;">🎚️ Geschwindigkeit einstellen:</label>
+<input type="range" id="speedSlider" min="0" max="55" value="0" style="width:100%;cursor:pointer;height:6px;" oninput="setScooterSpeed(this.value)" disabled>
+<div style="text-align:center;color:#00ffb3;margin-top:8px;font-weight:bold;">
+<span id="sliderValue">0</span> km/h
+</div>
+</div>
+
+<div id="map"></div>
+
+<canvas id="logChart" width="900" height="200"></canvas>
+
+<div class="log" id="log">Bereit.</div>
+
+</div>
+
+<script>
+
+let map, marker;
+let speedData = [];
+let startTime = Date.now();
+let speedUnlocked = false;
+let bluetoothDevice = null;
+let characteristicSpeed = null;
+let characteristicCommand = null;
+const MAX_SPEED_LOCKED = 25;
+const MAX_SPEED_UNLOCKED = 55;
+
+// Segway ZT3 Pro BLE Service UUIDs
+const SEGWAY_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const SPEED_CHARACTERISTIC_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const COMMAND_CHARACTERISTIC_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+
+function log(t){
+document.getElementById("log").innerText = t;
+}
+
+async function setScooterSpeed(value){
+document.getElementById("sliderValue").innerText = value;
+
+if(!characteristicSpeed || !bluetoothDevice){
+log("⚠️ Roller nicht verbunden");
+return;
+}
+
+try{
+// Segway Command Format: Speed in km/h als 16-bit Integer
+let speedCmd = new Uint8Array([0x01, parseInt(value)]);
+
+// Versuche über den Command-Characteristic zu schreiben
+if(characteristicCommand){
+await characteristicCommand.writeValue(speedCmd);
+log("📤 Speed: " + value + " km/h gesendet");
+}else{
+log("⚠️ Command nicht verfügbar");
+}
+
+}catch(error){
+log("❌ Fehler: " + error.message);
+}
+}
+
+async function connectBluetooth(){
+try{
+log("🔍 Suche Segway ZT3 Pro...");
+
+bluetoothDevice = await navigator.bluetooth.requestDevice({
+filters: [{name: 'Segway'}],
+optionalServices: [SEGWAY_SERVICE_UUID]
+});
+
+log("📡 Verbinde mit Bluetooth...");
+const server = await bluetoothDevice.gatt.connect();
+
+const service = await server.getPrimaryService(SEGWAY_SERVICE_UUID);
+characteristicSpeed = await service.getCharacteristic(SPEED_CHARACTERISTIC_UUID);
+characteristicCommand = await service.getCharacteristic(COMMAND_CHARACTERISTIC_UUID);
+
+await characteristicSpeed.startNotifications();
+characteristicSpeed.addEventListener('characteristicvaluechanged', handleSpeedData);
+
+log("✅ Segway verbunden!");
+document.getElementById("btConnect").style.background = "#00ff88";
+document.getElementById("btConnect").textContent = "📡 BT ✔";
+document.getElementById("speedSlider").disabled = false;
+
+}catch(error){
+log("❌ BT Fehler: " + error.message);
+}
+}
+
+function handleSpeedData(event){
+const value = event.target.value;
+let speed = value.getUint16(0, true) / 100; // Segway sendet Speed in cm/s
+
+let speedKmh = speed * 3.6;
+let maxSpeed = speedUnlocked ? MAX_SPEED_UNLOCKED : MAX_SPEED_LOCKED;
+
+if(speedKmh > maxSpeed) speedKmh = maxSpeed;
+
+document.getElementById("speed").innerText = speedKmh.toFixed(1);
+
+speedData.push(speedKmh);
+if(speedData.length>30) speedData.shift();
+
+drawChart();
+}
+
+function toggleSpeedUnlock(){
+speedUnlocked = !speedUnlocked;
+let btn = document.getElementById("unlockBtn");
+
+if(speedUnlocked){
+btn.textContent = "🔒 Lock";
+btn.style.background = "#00ff88";
+log("⚡ Speed Unlock aktiviert! Max: 55 km/h");
+}else{
+btn.textContent = "🔓 Unlock";
+btn.style.background = "#ff6b35";
+log("🔒 Speed limitiert auf 25 km/h");
+}
+}
+
+function initMap(){
+map = L.map('map').setView([51.0,10.0],6);
+
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
+attribution:''
+}).addTo(map);
+
+marker = L.marker([51.0,10.0]).addTo(map);
+}
+
+function startGPS(){
+navigator.geolocation.watchPosition(pos=>{
+let lat = pos.coords.latitude;
+let lon = pos.coords.longitude;
+
+document.getElementById("gps").innerText =
+lat.toFixed(4)+", "+lon.toFixed(4);
+
+marker.setLatLng([lat,lon]);
+map.setView([lat,lon],15);
+
+});
+}
+
+function drawChart(){
+
+let c = document.getElementById("logChart");
+let ctx = c.getContext("2d");
+
+ctx.clearRect(0,0,c.width,c.height);
+
+ctx.strokeStyle="#00ffb3";
+ctx.beginPath();
+
+for(let i=0;i<speedData.length;i++){
+let x = i*(c.width/speedData.length);
+let y = 200 - speedData[i]*6;
+
+if(i==0) ctx.moveTo(x,y);
+else ctx.lineTo(x,y);
+}
+
+ctx.stroke();
+}
+
+function connect(){
+log("Starte System...");
+initMap();
+startGPS();
+document.getElementById("btConnect").style.display = "block";
+document.getElementById("unlockBtn").style.display = "block";
+log("Dashboard aktiv ✔ | Bluetooth bereit");
+}
+
+</script>
+
+</body>
+</html>
